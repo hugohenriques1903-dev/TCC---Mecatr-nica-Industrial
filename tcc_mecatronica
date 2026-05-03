@@ -1,0 +1,226 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+#define ONE_WIRE_BUS 4
+
+const char* ssid = "Lenovo";           // Nome da rede Wi-Fi
+const char* key = "12345678";          // Senha da rede Wi-Fi
+const char* broker = "test.mosquitto.org"; // Endereço do broker MQTT
+const char* clientid = "projHugo";     // Identificação do cliente MQTT dentro da rede
+const int RPWM_Pin = 18;               // Pino PWM para RPWM
+const int LPWM_Pin = 19;               // Pino PWM para LPWM
+int port = 1883;                       // Porta de comunicação MQTT
+
+WiFiClient wifiClient;
+PubSubClient mqttClient(wifiClient);
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+
+enum Estados {
+    Ligado = 1,
+    Potencia75 = 2,
+    Potencia50 = 3,
+    Desligado = 4
+};
+
+Estados estado;
+float temperatura1;
+char auxChar[6];
+float setpoint = 0.0;
+
+char* estados2char(Estados est) {
+    switch (est) {
+        case Ligado:
+            return "Ligado 100%";
+        case Potencia75:
+            return "Potencia 75%";
+        case Potencia50:
+            return "Potencia 50%";
+        case Desligado:
+            return "Desligado 0%";
+    }
+    return "";
+}
+
+void callback(char* topic, byte* payload, unsigned int length) {
+    Serial.print("Message arrived [");
+    Serial.print(topic);
+    Serial.print("] ");
+    
+    String message;
+    for (unsigned int i = 0; i < length; i++) {
+        message += (char)payload[i];
+    }
+    Serial.println(message);
+    
+    if (String(topic) == "setpoint") {
+        setpoint = message.toFloat(); // Converte a mensagem recebida para float e ajusta o setpoint
+    }
+}
+
+void conexao_wifi() {
+    Serial.print("Conectando-se ao Wi-Fi ");
+    Serial.print(ssid);
+    Serial.print(" ");
+    
+    WiFi.begin(ssid, key);
+    while (WiFi.status() != WL_CONNECTED) {
+        delay(100);
+        Serial.print(".");
+    }
+    Serial.println(" Conectado!");
+}
+
+void conexao_broker() {
+    mqttClient.setServer(broker, port);
+    mqttClient.setCallback(callback);
+    
+    while (!mqttClient.connected()) {
+        Serial.print("Conectando-se ao Broker ");
+        if (mqttClient.connect(clientid)) {
+            Serial.println(" Conectado!");
+            mqttClient.subscribe("setpoint"); // Inscreve-se no tópico "setpoint"
+        } else {
+            Serial.print(".");
+            delay(100);
+        }
+    }
+}
+
+void setup() {
+    Serial.begin(115200);
+    pinMode(RPWM_Pin, OUTPUT);
+    pinMode(LPWM_Pin, OUTPUT);
+    
+    // Inicializar os pinos PWM
+    digitalWrite(RPWM_Pin, LOW);
+    digitalWrite(LPWM_Pin, LOW);
+    
+    // Configurar os pinos PWM
+    ledcAttach(RPWM_Pin, 15000, 8);  // Pino, frequência 15kHz, resolução 8 bits
+    ledcAttach(LPWM_Pin, 15000, 8);  // Pino, frequência 15kHz, resolução 8 bits
+    
+    estado = Ligado;
+    conexao_wifi();
+    conexao_broker();
+    mqttClient.publish(clientid, estados2char(estado));
+    mqttClient.subscribe("setpoint");
+    sensors.begin();
+}
+
+void lerTemperatura() {
+    sensors.requestTemperatures();
+    // Obtenha a temperatura em Celsius
+    temperatura1 = sensors.getTempCByIndex(0);
+    
+    // Verifique se a leitura é válida
+    if (temperatura1 != DEVICE_DISCONNECTED_C) {
+        Serial.print("Temperatura: ");
+        Serial.print(temperatura1);
+        Serial.println(" °C");
+        
+        // Converta o valor da temperatura para uma string
+        dtostrf(temperatura1, 5, 2, auxChar); // 5 é a largura mínima, 2 é o número de casas decimais
+        
+        // Exiba o valor convertido
+        Serial.print("Temperatura como char: ");
+        Serial.println(auxChar);
+        // Aqui você pode usar 'auxChar' conforme necessário
+    } else {
+        Serial.println("Erro ao ler o sensor de temperatura");
+    }
+}
+
+void publicarEstado(Estados est) {
+    mqttClient.publish("estado", estados2char(est));
+}
+
+void ligado() {
+    mqttClient.loop();
+    lerTemperatura();
+    ledcWrite(RPWM_Pin, 255); // 100% de PWM no RPWM
+    dtostrf(temperatura1, 4, 1, auxChar);
+    mqttClient.publish("temperatura1", auxChar);
+    publicarEstado(estado);
+    
+    if (temperatura1 - setpoint < 3) {
+        estado = Potencia75;
+    }
+}
+
+void potencia75() {
+    mqttClient.loop();
+    lerTemperatura();
+    ledcWrite(RPWM_Pin, 191); // 75% de PWM no RPWM
+    dtostrf(temperatura1, 4, 1, auxChar);
+    mqttClient.publish("temperatura1", auxChar);
+    publicarEstado(estado);
+    
+    if (temperatura1 - setpoint < 1) {
+        estado = Potencia50;
+    }
+    if (temperatura1 - setpoint >= 3) {
+        estado = Ligado;
+    }
+}
+
+void potencia50() {
+    mqttClient.loop();
+    lerTemperatura();
+    ledcWrite(RPWM_Pin, 128); // 50% de PWM no RPWM
+    dtostrf(temperatura1, 4, 1, auxChar);
+    mqttClient.publish("temperatura1", auxChar);
+    publicarEstado(estado);
+    
+    if (temperatura1 - setpoint < -1) {
+        estado = Desligado;
+    }
+    if (temperatura1 - setpoint >= 2) {
+        estado = Potencia75;
+    }
+}
+
+void desligado() {
+    mqttClient.loop();
+    lerTemperatura();
+    ledcWrite(RPWM_Pin, 0); // 0% de PWM no RPWM
+    dtostrf(temperatura1, 4, 1, auxChar);
+    mqttClient.publish("temperatura1", auxChar);
+    publicarEstado(estado);
+    
+    if (temperatura1 - setpoint >= 1) {
+        estado = Potencia50;
+    }
+}
+
+void loop() {
+    if (WiFi.status() != WL_CONNECTED) {
+        conexao_wifi();
+    }
+    
+    if (!mqttClient.connected()) {
+        conexao_broker();
+    }
+    
+    switch (estado) {
+        case Ligado:
+            ligado();
+            Serial.println("Estado Ligado!");
+            break;
+        case Potencia75:
+            potencia75();
+            Serial.println("Estado Potencia75!");
+            break;
+        case Potencia50:
+            potencia50();
+            Serial.println("Estado Potencia50!");
+            break;
+        case Desligado:
+            desligado();
+            Serial.println("Estado Desligado!");
+            break;
+    }
+}
